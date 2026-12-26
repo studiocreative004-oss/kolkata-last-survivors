@@ -65,7 +65,7 @@ wss.on('connection', (ws) => {
   players.set(id, state);
 
   ws.send(JSON.stringify({ type: 'welcome', id, roster: getRoster() }));
-  broadcast({ type: 'join', player: getRoster().find((r) => r.id === id) }, id);
+  broadcast({ type: 'join', player: getRoster().find((r) => r.id === id), roster: getRoster() }, id);
   console.log(`[LAN] ${id} joined (${players.size}/${MAX_PLAYERS})`);
 
   ws.on('message', (raw) => {
@@ -85,11 +85,11 @@ wss.on('connection', (ws) => {
       me.outfit = String(data.outfit || me.outfit);
       broadcast({ type: 'roster', roster: getRoster() });
     } else if (data.type === 'state') {
-      me.x = Number(data.x) || 0;
-      me.y = Number(data.y) || 0;
-      me.z = Number(data.z) || 0;
-      me.rotY = Number(data.rotY) || 0;
-      me.hp = Number(data.hp) || 100;
+      me.x = Number.isFinite(Number(data.x)) ? Number(data.x) : me.x;
+      me.y = Number.isFinite(Number(data.y)) ? Number(data.y) : me.y;
+      me.z = Number.isFinite(Number(data.z)) ? Number(data.z) : me.z;
+      me.rotY = Number.isFinite(Number(data.rotY)) ? Number(data.rotY) : me.rotY;
+      me.hp = Number.isFinite(Number(data.hp)) ? Math.max(0, Number(data.hp)) : me.hp;
       broadcast({ type: 'state', id, x: me.x, y: me.y, z: me.z, rotY: me.rotY, hp: me.hp }, id);
     } else if (data.type === 'action') {
       broadcast({ type: 'action', id, action: data.action, data: data.data }, id);

@@ -238,7 +238,7 @@ export function buildSandbagWall(x, z, rotY = 0) {
   return g;
 }
 
-export function buildBurningBarrel(x, z) {
+export function buildBurningBarrel(x, z, withLight = true) {
   const g = new THREE.Group();
   g.position.set(x, 0, z);
   const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.45, 0.45, 1.05, 8), fm(0x4a2f24, 0.8, 0.3));
@@ -250,9 +250,12 @@ export function buildBurningBarrel(x, z) {
   );
   flame.position.y = 1.38;
   g.add(flame);
-  const light = new THREE.PointLight(0xff6b21, 5.5, 22);
-  light.position.y = 2.0;
-  g.add(light);
+  let light = null;
+  if (withLight) {
+    light = new THREE.PointLight(0xff6b21, 5.5, 22);
+    light.position.y = 2.0;
+    g.add(light);
+  }
   g.userData = { flame, light };
   return g;
 }
@@ -286,7 +289,7 @@ export function createAtmosphereField(count = 220, spread = 60) {
   for (let i = 0; i < count; i++) {
     pos[i * 3] = (Math.random() - 0.5) * spread;
     pos[i * 3 + 1] = Math.random() * 18;
-    pos[i * 3 + 2] = (Math.random() - 0.5) * 180;
+    pos[i * 3 + 2] = (Math.random() - 0.5) * spread;
   }
   geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   const mat = new THREE.PointsMaterial({ color: 0xffd8b0, size: 0.22, transparent: true, opacity: 0.45 });

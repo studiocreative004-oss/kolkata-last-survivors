@@ -28,7 +28,7 @@ A classified government bio-experiment in South Kolkata leaks into the drainage 
 Pick any Kolkata district (**Behala, Gariahat, Park Street, Esplanade, Maidan, Alipore**) for endless escalating zombie waves, leaderboard high scores (`localStorage`), and instant NPC vendor upgrades between waves.
 
 > [!NOTE]
-> **Multiplayer Roadmap:** The current playable build is a single-player local web/mobile client. For real-time 2–4 player co-op & Deathmatch, connect the lobby/match state to an authoritative **Node.js + Colyseus (or Socket.IO)** room server syncing player transforms, zombie wave seeds, hits, and vendor inventories.
+> **Multiplayer (4-Player LAN Co-op):** The build includes a real-time 4-player LAN WebSocket co-op server (`server/lan-server.js`, launched via `npm run lan`) alongside Solo + 3 AI Squadmates mode, syncing player transforms, character/weapon/outfit profiles, and squad rosters.
 
 ---
 

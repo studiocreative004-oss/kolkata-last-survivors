@@ -54,6 +54,7 @@ const ui = {
   mapGrid: $('#map-grid'),
   charGrid: $('#char-grid'),
   playBtn: $('#play-btn'),
+  lobbyEyebrow: $('#lobby-eyebrow'),
   selectedSummary: $('#selected-summary'),
   bestScoreLabel: $('#best-score-label'),
   touchToggleBtn: $('#touch-toggle-btn'),
@@ -158,13 +159,15 @@ const lanStatus = $('#lan-status');
 // Real 4-Player LAN WebSocket client
 let lanWs = null;
 let lanMyId = null;
-const remotePlayers = new Map(); // id -> { mesh, targetX, targetY, targetZ, targetRotY }
+const lanRoster = new Map(); // id -> { id, name, charId, weaponId, outfit }
+const remotePlayers = new Map(); // id -> { mesh, tx, ty, tz, tr }
 let lanSyncTimer = 0;
 
 function connectLan() {
   const url = lanUrlInput.value.trim();
   if (!url) return;
   if (lanWs) { try { lanWs.close(); } catch {} }
+  lanRoster.clear();
   lanStatus.textContent = 'Connecting...';
   try {
     lanWs = new WebSocket(url);
@@ -187,20 +190,33 @@ function connectLan() {
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'welcome') {
       lanMyId = msg.id;
-      lanStatus.textContent = `Joined as ${lanMyId} (${msg.roster.length}/4 players)`;
+      lanRoster.clear();
+      if (Array.isArray(msg.roster)) {
+        for (const p of msg.roster) lanRoster.set(p.id, p);
+      }
+      lanStatus.textContent = `Joined as ${lanMyId} (${lanRoster.size}/4 players)`;
     } else if (msg.type === 'roster' || msg.type === 'join') {
-      if (msg.roster) lanStatus.textContent = `Squad ready: ${msg.roster.length}/4 players`;
+      if (Array.isArray(msg.roster)) {
+        lanRoster.clear();
+        for (const p of msg.roster) lanRoster.set(p.id, p);
+        lanStatus.textContent = `Squad ready: ${lanRoster.size}/4 players`;
+      } else if (msg.player && msg.player.id) {
+        lanRoster.set(msg.player.id, msg.player);
+        lanStatus.textContent = `Squad ready: ${lanRoster.size}/4 players`;
+      }
     } else if (msg.type === 'state' && msg.id !== lanMyId && gameState === 'playing') {
       let rp = remotePlayers.get(msg.id);
       if (!rp) {
-        const cfg = CHARACTERS.find((c) => c.id === msg.charId) || CHARACTERS[1];
-        const m = createHeroMesh(cfg, 'pistol', 'classical');
+        const meta = lanRoster.get(msg.id);
+        const cfg = CHARACTERS.find((c) => c.id === (meta?.charId || msg.charId)) || CHARACTERS[1];
+        const m = createHeroMesh(cfg, meta?.weaponId || 'pistol', meta?.outfit || 'classical');
         dynamicGroup.add(m);
         rp = { mesh: m, tx: msg.x, ty: msg.y, tz: msg.z, tr: msg.rotY };
         remotePlayers.set(msg.id, rp);
       }
       rp.tx = msg.x; rp.ty = msg.y; rp.tz = msg.z; rp.tr = msg.rotY;
     } else if (msg.type === 'leave') {
+      lanRoster.delete(msg.id);
       const rp = remotePlayers.get(msg.id);
       if (rp) { dynamicGroup.remove(rp.mesh); remotePlayers.delete(msg.id); }
     }
@@ -501,7 +517,14 @@ function renderLobby() {
 
   const locLabel = playMode === 'story' ? `CH.${String(selectedChapter.ch).padStart(2, '0')} ${selectedMap.name}` : `DM · ${selectedMap.name}`;
   ui.selectedSummary.textContent = `${locLabel} · ${selectedChar.name} · ${DIFFICULTIES[selectedDiffKey].label.toUpperCase()}`;
-  ui.bestScoreLabel.textContent = `BEST: ${saveData.bestScore.toLocaleString()} · CH: ${saveData.maxChapter}/10`;
+  if (ui.lobbyEyebrow) {
+    ui.lobbyEyebrow.textContent = playMode === 'story'
+      ? 'BEHALA → DHARMATALA · 10 STORY CHAPTERS'
+      : 'OPEN-WORLD KOLKATA · ENDLESS DEATHMATCH';
+  }
+  ui.bestScoreLabel.textContent = playMode === 'story'
+    ? `BEST: ${saveData.bestScore.toLocaleString()} · CH: ${saveData.maxChapter}/10`
+    : `BEST: ${saveData.bestScore.toLocaleString()} · OPEN CITY 300×300M`;
 }
 
 ui.tabStory.addEventListener('click', () => {
@@ -560,7 +583,7 @@ ui.touchToggleBtn.addEventListener('click', () => {
 
 // ==================== THREE.JS LOW-POLY SETUP ====================
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.1, 380);
+const camera = new THREE.PerspectiveCamera(64, window.innerWidth / window.innerHeight, 0.1, 520);
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isTouchDevice ? 1.5 : 1.8));
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -614,9 +637,11 @@ function addCyl(parent, x, y, z, rt, rb, h, material, seg = 7) {
   return m;
 }
 
-// ==================== WORLD BUILDER ====================
+// ==================== WORLD BUILDER & AABB COLLISION ====================
 let safeHouse = null;
-let npcVendor = null;
+let npcVendors = [];
+let worldColliders = [];
+let cityBlockFootprints = [];
 let beaconLight = null;
 let chopperRotor = null;
 let aiBots = [];
@@ -628,6 +653,48 @@ let comboTimer = 0;
 let fireHeld = false;
 let banterTimer = 14;
 let lastBanterIdx = -1;
+
+function addCollider(cx, cz, w, d) {
+  worldColliders.push({
+    minX: cx - w * 0.5,
+    maxX: cx + w * 0.5,
+    minZ: cz - d * 0.5,
+    maxZ: cz + d * 0.5
+  });
+}
+
+function isInsideCollider(x, z, pad = 1.0) {
+  for (let i = 0; i < worldColliders.length; i++) {
+    const c = worldColliders[i];
+    if (x > c.minX - pad && x < c.maxX + pad && z > c.minZ - pad && z < c.maxZ + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function resolveWorldCollision(pos, radius = 0.55) {
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < worldColliders.length; i++) {
+      const c = worldColliders[i];
+      const minX = c.minX - radius;
+      const maxX = c.maxX + radius;
+      const minZ = c.minZ - radius;
+      const maxZ = c.maxZ + radius;
+      if (pos.x > minX && pos.x < maxX && pos.z > minZ && pos.z < maxZ) {
+        const dxL = pos.x - minX;
+        const dxR = maxX - pos.x;
+        const dzT = pos.z - minZ;
+        const dzB = maxZ - pos.z;
+        const minPen = Math.min(dxL, dxR, dzT, dzB);
+        if (minPen === dxL) pos.x = minX;
+        else if (minPen === dxR) pos.x = maxX;
+        else if (minPen === dzT) pos.z = minZ;
+        else pos.z = maxZ;
+      }
+    }
+  }
+}
 
 // Per-Character Bengali Voice Pack Player (every hero has their own unique voice!)
 function playCharVox(kind) {
@@ -641,31 +708,31 @@ function clearGroup(g) {
 
 function buildHowrahBridge(parent) {
   const bg = new THREE.Group();
-  bg.position.set(0, 0, -148);
+  bg.position.set(0, 0, -168);
   const steel = mat(0x3a414a, 0.7, 0.45);
-  addBox(bg, -34, 18, 0, 5, 38, 6, steel, false);
-  addBox(bg, 34, 18, 0, 5, 38, 6, steel, false);
-  addBox(bg, 0, 6, 0, 120, 2.4, 8, steel, false);
-  for (let i = -32; i <= 32; i += 8) {
-    const archY = 14 + Math.cos((i / 34) * (Math.PI / 2)) * 18;
-    addBox(bg, i, archY, 0, 8.5, 1.4, 1.4, steel, false);
-    addBox(bg, i, (archY + 6) / 2, 0, 0.8, archY - 6, 0.8, steel, false);
+  addBox(bg, -44, 22, 0, 6, 46, 7, steel, false);
+  addBox(bg, 44, 22, 0, 6, 46, 7, steel, false);
+  addBox(bg, 0, 7, 0, 160, 2.8, 9, steel, false);
+  for (let i = -42; i <= 42; i += 8) {
+    const archY = 17 + Math.cos((i / 44) * (Math.PI / 2)) * 22;
+    addBox(bg, i, archY, 0, 8.5, 1.5, 1.5, steel, false);
+    addBox(bg, i, (archY + 7) / 2, 0, 0.8, archY - 7, 0.8, steel, false);
   }
   parent.add(bg);
 }
 
 function buildVictoriaMemorial(parent) {
   const vg = new THREE.Group();
-  vg.position.set(0, 0, -142);
+  vg.position.set(0, 0, -165);
   const marble = mat(0xd8d3c8, 0.72, 0.08);
-  addBox(vg, 0, 7, 0, 48, 14, 24, marble, false);
-  addBox(vg, 0, 16, 0, 18, 6, 16, marble, false);
-  const dome = new THREE.Mesh(new THREE.SphereGeometry(9.5, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), marble);
-  dome.position.set(0, 19, 0);
+  addBox(vg, 0, 8, 0, 56, 16, 28, marble, false);
+  addBox(vg, 0, 19, 0, 22, 7, 18, marble, false);
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(11, 10, 8, 0, Math.PI * 2, 0, Math.PI / 2), marble);
+  dome.position.set(0, 22.5, 0);
   vg.add(dome);
-  for (const sx of [-20, 20]) {
-    addCyl(vg, sx, 15, 10, 2.6, 2.8, 16, marble, 8);
-    addCyl(vg, sx, 15, -10, 2.6, 2.8, 16, marble, 8);
+  for (const sx of [-24, 24]) {
+    addCyl(vg, sx, 17, 12, 2.8, 3.0, 18, marble, 8);
+    addCyl(vg, sx, 17, -12, 2.8, 3.0, 18, marble, 8);
   }
   parent.add(vg);
 }
@@ -685,6 +752,8 @@ function buildTaxi(parent, x, z, rotY = 0) {
   addBox(g, 0.7, 0.72, 2.08, 0.32, 0.22, 0.06, new THREE.MeshBasicMaterial({ color: 0xffe9aa }), false);
   for (const xx of [-1.0, 1.0]) for (const zz of [-1.3, 1.3]) addCyl(g, xx, 0.35, zz, 0.38, 0.38, 0.22, dark, 8).rotation.x = Math.PI / 2;
   parent.add(g);
+  const c = Math.abs(Math.cos(rotY)), s = Math.abs(Math.sin(rotY));
+  addCollider(x, z, 2.15 * c + 4.15 * s, 4.15 * c + 2.15 * s);
 }
 
 function buildTram(parent, x, z) {
@@ -695,6 +764,7 @@ function buildTram(parent, x, z) {
   addBox(g, 0, 3.02, 0, 2.35, 0.2, 11.2, mat(0x1f2226));
   addCyl(g, 0, 4.2, 0, 0.04, 0.05, 2.4, mat(0x1f2226), 6);
   parent.add(g);
+  addCollider(x, z, 2.6, 11.4);
 }
 
 function buildBus(parent, x, z, rotY = -0.1) {
@@ -704,31 +774,32 @@ function buildBus(parent, x, z, rotY = -0.1) {
   addBox(g, 0, 1.55, 0, 3.1, 3.0, 9.6, mat(0x234c66, 0.65));
   addBox(g, 0, 3.12, 0, 3.05, 0.2, 9.4, mat(0x1d2024));
   parent.add(g);
+  const c = Math.abs(Math.cos(rotY)), s = Math.abs(Math.sin(rotY));
+  addCollider(x, z, 3.1 * c + 9.6 * s, 9.6 * c + 3.1 * s);
 }
 
-function buildNpcVendor(parent, x, z) {
+function buildNpcVendor(parent, x, z, withLight = true) {
   const g = new THREE.Group();
   g.position.set(x, 0, z);
-  // Stall counter & canopy
   addBox(g, 0, 0.65, 0, 3.4, 1.3, 1.6, mat(0x6e472b));
   addBox(g, 0, 2.65, 0, 3.8, 0.22, 2.2, mat(0xd96b27));
   addCyl(g, -1.6, 1.6, -0.7, 0.08, 0.08, 2.1, mat(0x25282c), 6);
   addCyl(g, 1.6, 1.6, -0.7, 0.08, 0.08, 2.1, mat(0x25282c), 6);
-  // Vendor NPC figure behind counter
   const npcBody = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 0.6, 4, 6), mat(0xe6e2d5));
   npcBody.position.set(0, 1.35, -0.95);
   g.add(npcBody);
   const npcHead = new THREE.Mesh(new THREE.DodecahedronGeometry(0.25, 0), mat(0xb58262));
   npcHead.position.set(0, 2.02, -0.95);
   g.add(npcHead);
-  // Shop sign
   const tex = createSignTexture('দাদার দোকান', 'SHOP [E]', '#2b1b12', '#ffd166', '#ff9900');
   const sign = new THREE.Mesh(new THREE.PlaneGeometry(3.2, 1.1), new THREE.MeshBasicMaterial({ map: tex }));
   sign.position.set(0, 3.3, 0.9);
   g.add(sign);
-  const light = new THREE.PointLight(0xffb84d, 3.5, 16);
-  light.position.set(0, 2.4, 0.8);
-  g.add(light);
+  if (withLight) {
+    const light = new THREE.PointLight(0xffb84d, 3.5, 16);
+    light.position.set(0, 2.4, 0.8);
+    g.add(light);
+  }
   const ring = new THREE.Mesh(
     new THREE.RingGeometry(1.9, 2.2, 20),
     new THREE.MeshBasicMaterial({ color: 0xffb84d, side: THREE.DoubleSide, transparent: true, opacity: 0.72 })
@@ -737,11 +808,17 @@ function buildNpcVendor(parent, x, z) {
   ring.position.y = 0.08;
   g.add(ring);
   parent.add(g);
+  npcVendors.push(g);
+  addCollider(x, z, 3.6, 2.0);
   return g;
 }
 
 function buildWorld(mp) {
   clearGroup(worldGroup);
+  worldColliders = [];
+  cityBlockFootprints = [];
+  npcVendors = [];
+
   scene.background = createSkyGradientTexture(mp.sky, mp.fog);
   scene.fog = new THREE.FogExp2(mp.fog, mp.fogDensity);
   hemiLight.color.setHex(mp.hemiSky);
@@ -753,34 +830,62 @@ function buildWorld(mp) {
   const isMaidan = mp.id === 'maidan';
   const roadTex = createRoadTexture(isMaidan);
   const roadMat = new THREE.MeshStandardMaterial({ map: roadTex, roughness: mp.neon ? 0.5 : 0.88, flatShading: true });
+  const dark = mat(0x202328);
+  const asphaltMat = mat(0x25282e, 0.9);
+  const sidewalkMat = mat(0x5c5954, 0.94);
 
-  const ground = new THREE.Mesh(new THREE.PlaneGeometry(mp.roadWidth + 140, 260), isMaidan ? roadMat : mat(0x1f2226));
+  // 340m x 340m city ground base
+  const ground = new THREE.Mesh(new THREE.PlaneGeometry(340, 340), isMaidan ? roadMat : mat(0x1b1e23));
   ground.rotation.x = -Math.PI / 2;
-  ground.position.y = -0.02;
+  ground.position.y = -0.03;
   ground.receiveShadow = true;
   worldGroup.add(ground);
 
-  const road = new THREE.Mesh(new THREE.PlaneGeometry(mp.roadWidth, 210), roadMat);
-  road.rotation.x = -Math.PI / 2;
-  road.position.y = 0.01;
-  road.receiveShadow = true;
-  worldGroup.add(road);
+  // ---- GTA INTERSECTING STREET GRID (3 N-S Avenues + 3 E-W Cross-Streets) ----
+  // Central N-S Grand Avenue (x = -16..16, z = -148..148)
+  const mainAve = new THREE.Mesh(new THREE.PlaneGeometry(32, 296), roadMat);
+  mainAve.rotation.x = -Math.PI / 2;
+  mainAve.position.y = 0.01;
+  mainAve.receiveShadow = true;
+  worldGroup.add(mainAve);
 
-  if (!isMaidan) {
-    const swX = mp.roadWidth / 2 + 2.4;
-    addBox(worldGroup, -swX, 0.1, 0, 4.8, 0.24, 210, mat(0x63605b), false);
-    addBox(worldGroup, swX, 0.1, 0, 4.8, 0.24, 210, mat(0x63605b), false);
+  // West & East Parallel Avenues (x = -74, x = 74, width 24)
+  for (const ax of [-74, 74]) {
+    const ave = new THREE.Mesh(new THREE.PlaneGeometry(24, 296), roadMat);
+    ave.rotation.x = -Math.PI / 2;
+    ave.position.set(ax, 0.01, 0);
+    ave.receiveShadow = true;
+    worldGroup.add(ave);
   }
+
+  // Three East-West Cross-Streets (z = -72, 0, 72, width 20)
+  for (const cz of [-72, 0, 72]) {
+    const cross = new THREE.Mesh(new THREE.PlaneGeometry(296, 20), isMaidan ? roadMat : asphaltMat);
+    cross.rotation.x = -Math.PI / 2;
+    cross.position.set(0, 0.015, cz);
+    cross.receiveShadow = true;
+    worldGroup.add(cross);
+  }
+
+  // Crosswalk stripes at all 9 intersections
+  const stripeMat = mat(0xdad4c5, 0.85);
+  for (const ix of [-74, 0, 74]) {
+    for (const iz of [-72, 0, 72]) {
+      for (let s = -8; s <= 8; s += 3.2) {
+        addBox(worldGroup, ix + s, 0.025, iz - 10.5, 1.3, 0.02, 2.2, stripeMat, false);
+        addBox(worldGroup, ix + s, 0.025, iz + 10.5, 1.3, 0.02, 2.2, stripeMat, false);
+      }
+    }
+  }
+
+  // Tram rails along Central Grand Avenue
   if (mp.hasTram) {
     const rail = mat(0x889098, 0.35, 0.8);
-    addBox(worldGroup, 3.2, 0.025, 0, 0.1, 0.04, 195, rail, false);
-    addBox(worldGroup, 4.7, 0.025, 0, 0.1, 0.04, 195, rail, false);
+    addBox(worldGroup, 3.2, 0.03, 0, 0.1, 0.04, 290, rail, false);
+    addBox(worldGroup, 4.7, 0.03, 0, 0.1, 0.04, 290, rail, false);
   }
 
-  const dark = mat(0x202328);
-  const winMat = mat(mp.neon ? 0x262848 : 0x16222a, 0.35, 0.3);
-  const rust = mat(0x6e4332);
-  const neonColors = [0xff4f9a, 0x48c6ef, 0xf5b82e, 0x3be898];
+  // ---- 16 CITY BLOCKS (4 X-bands x 4 Z-bands) ----
   const signLabels = [
     [mp.bengali, mp.name],
     ['চা-দোকান', 'TEA STALL'],
@@ -788,100 +893,144 @@ function buildWorld(mp) {
     ['কলকাতা', 'SAFE ZONE'],
     ['ট্রাম ডিপো', 'DEPOT 04']
   ];
+  const xBands = [
+    { min: -136, max: -88 },
+    { min: -60, max: -18 },
+    { min: 18, max: 60 },
+    { min: 88, max: 136 }
+  ];
+  const zBands = [
+    { min: -138, max: -84 },
+    { min: -60, max: -12 },
+    { min: 12, max: 60 },
+    { min: 84, max: 138 }
+  ];
 
-  if (!isMaidan) {
-    const bOffset = mp.roadWidth / 2 + 8.6;
-    for (let z = -98, i = 0; z < 104; z += 14, i++) {
-      for (const side of [-1, 1]) {
-        const idx = i + (side > 0 ? 3 : 0);
-        const w = 10 + (idx % 3) * 1.4;
-        const d = 9.5;
-        const h = 11 + ((idx * 3) % 5) * 2.4;
-        const pair = i % 2 === 0 ? signLabels[(i + (side > 0 ? 1 : 0)) % signLabels.length] : null;
-        const bldg = buildColonialBuilding(
-          side * (bOffset + (idx % 2) * 1.1),
-          z + (side > 0 ? -4 : 0),
-          w, d, h,
-          side < 0 ? Math.PI / 2 : -Math.PI / 2,
-          mp.neon,
-          pair
-        );
-        worldGroup.add(bldg);
-      }
-    }
-  } else {
-    for (let z = -85; z <= 85; z += 18) {
-      for (const side of [-1, 1]) {
-        const tx = side * (22 + Math.random() * 14);
-        addCyl(worldGroup, tx, 2.4, z, 0.28, 0.42, 4.8, mat(0x4b3b2e), 6);
-        const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(2.8, 0), mat(0x2e4a2b));
-        crown.position.set(tx, 5.6, z);
-        worldGroup.add(crown);
+  let blockIdx = 0;
+  for (let xi = 0; xi < xBands.length; xi++) {
+    for (let zi = 0; zi < zBands.length; zi++) {
+      blockIdx++;
+      const xb = xBands[xi];
+      const zb = zBands[zi];
+      const cx = (xb.min + xb.max) * 0.5;
+      const cz = (zb.min + zb.max) * 0.5;
+      const bw = xb.max - xb.min;
+      const bd = zb.max - zb.min;
+
+      // Sidewalk / Park base
+      addBox(worldGroup, cx, 0.06, cz, bw, 0.14, bd, isMaidan ? mat(0x324529, 0.95) : sidewalkMat, false);
+
+      if (isMaidan) {
+        // Maidan Open Park Blocks: lush trees & occasional colonial pavilion
+        for (let tx = xb.min + 8; tx <= xb.max - 8; tx += 16) {
+          for (let tz = zb.min + 8; tz <= zb.max - 8; tz += 18) {
+            const jx = tx + (((tx + tz) % 5) - 2) * 1.1;
+            const jz = tz + (((tx * 3 + tz) % 5) - 2) * 1.1;
+            addCyl(worldGroup, jx, 2.4, jz, 0.28, 0.42, 4.8, mat(0x4b3b2e), 6);
+            const crown = new THREE.Mesh(new THREE.DodecahedronGeometry(2.8, 0), mat(0x2e4a2b));
+            crown.position.set(jx, 5.6, jz);
+            worldGroup.add(crown);
+            addCollider(jx, jz, 1.0, 1.0);
+          }
+        }
+        if ((xi + zi) % 2 === 0) {
+          const pw = 12, pd = 10, ph = 7;
+          const bldg = buildColonialBuilding(cx, cz, pw, pd, ph, 0, false, signLabels[blockIdx % signLabels.length]);
+          worldGroup.add(bldg);
+          addCollider(cx, cz, pw, pd);
+          cityBlockFootprints.push({ x: cx, z: cz, w: pw, d: pd });
+        }
+      } else {
+        // Dense Kolkata City Blocks: 2 colonial buildings per block facing the avenues
+        const subOffsets = [-bd * 0.24, bd * 0.24];
+        for (let si = 0; si < subOffsets.length; si++) {
+          const bz = cz + subOffsets[si];
+          const w = 13 + ((blockIdx + si) % 3) * 2.2;
+          const d = Math.min(bw - 8, 22 + ((blockIdx + si) % 2) * 4);
+          const h = 11 + (((blockIdx * 3) + si) % 5) * 2.6;
+          const faceCenter = cx < 0 ? Math.PI / 2 : -Math.PI / 2;
+          const pair = (blockIdx + si) % 2 === 0 ? signLabels[(blockIdx + si) % signLabels.length] : null;
+          const bldg = buildColonialBuilding(cx, bz, w, d, h, faceCenter, mp.neon, pair);
+          worldGroup.add(bldg);
+          // Account for +-90 deg rotation: world X size = d, world Z size = w
+          addCollider(cx, bz, d, w);
+          cityBlockFootprints.push({ x: cx, z: bz, w: d, d: w });
+        }
       }
     }
   }
 
+  // Streetlights (emissive bulbs only — smart light budget for 60 FPS!)
   const lampColor = mp.neon ? 0xff77c8 : 0xffd28a;
-  const lampSide = isMaidan ? 19 : mp.roadWidth / 2 + 0.5;
-  for (let z = -76; z <= 80; z += 26) {
-    for (const side of [-1, 1]) {
-      const lx = side * lampSide;
-      const lz = z + (side > 0 ? 10 : 0);
-      addCyl(worldGroup, lx, 3.2, lz, 0.09, 0.13, 6.4, dark, 6);
-      const bulb = new THREE.Mesh(new THREE.IcosahedronGeometry(0.2, 0), new THREE.MeshBasicMaterial({ color: lampColor }));
-      bulb.position.set(lx - side * 0.9, 6.18, lz);
-      worldGroup.add(bulb);
-    }
-  }
-  if (!isMaidan) {
-    for (let z = -75; z < 80; z += 24) {
-      addCyl(worldGroup, 0, 7.2, z, 0.025, 0.025, mp.roadWidth + 2, dark, 5).rotation.z = Math.PI / 2;
+  const lampMat = new THREE.MeshBasicMaterial({ color: lampColor });
+  const bulbGeo = new THREE.IcosahedronGeometry(0.22, 0);
+  for (const ax of [0, -74, 74]) {
+    const halfW = ax === 0 ? 16.4 : 12.4;
+    for (let z = -120; z <= 120; z += 40) {
+      for (const side of [-1, 1]) {
+        const lx = ax + side * halfW;
+        addCyl(worldGroup, lx, 3.2, z, 0.09, 0.13, 6.4, dark, 6);
+        const bulb = new THREE.Mesh(bulbGeo, lampMat);
+        bulb.position.set(lx - side * 0.9, 6.18, z);
+        worldGroup.add(bulb);
+      }
     }
   }
 
+  // Overhead cables across Grand Avenue
   if (!isMaidan) {
-    buildTaxi(worldGroup, -mp.roadWidth * 0.28, -20, 0.12);
-    buildTaxi(worldGroup, -mp.roadWidth * 0.24, 18, -0.2);
-    if (mp.hasTram) buildTram(worldGroup, 3.95, -48);
-    else buildBus(worldGroup, mp.roadWidth * 0.26, -48, -0.14);
+    for (let z = -115; z <= 115; z += 38) {
+      addCyl(worldGroup, 0, 7.2, z, 0.025, 0.025, 34, dark, 5).rotation.z = Math.PI / 2;
+    }
+  }
+
+  // Vehicles & Barricades across the open city (with colliders)
+  buildTaxi(worldGroup, -9.5, -20, 0.12);
+  buildTaxi(worldGroup, -8.5, 18, -0.2);
+  buildTaxi(worldGroup, -78, 36, 0.35);
+  buildTaxi(worldGroup, 78, -32, -0.4);
+  buildTaxi(worldGroup, 36, -70, 1.45);
+  buildTaxi(worldGroup, -36, 72, 1.62);
+
+  if (mp.hasTram) {
+    buildTram(worldGroup, 3.95, -48);
+    buildTram(worldGroup, 3.95, 96);
   } else {
-    buildTaxi(worldGroup, -12, -26, 0.5);
-    buildBus(worldGroup, 14, -46, -0.35);
+    buildBus(worldGroup, 9.2, -48, -0.14);
+    buildBus(worldGroup, -70, -96, 0.18);
   }
+  buildBus(worldGroup, 70, 96, -0.22);
 
-  // Elevated Kolkata Metro Viaduct (PDF Page 1 signature look!)
+  // Elevated Kolkata Metro Viaduct along Grand Avenue
   if (mp.hasMetro) {
     const conc = mat(0x5d5e61, 0.92, 0.05);
     const dk = mat(0x2d3036, 0.85, 0.15);
-    // Overhead viaduct deck high above street
-    addBox(worldGroup, 0, 11.4, 0, 6.8, 1.35, 220, conc, false);
-    addBox(worldGroup, -3.5, 12.25, 0, 0.45, 0.9, 220, dk, false);
-    addBox(worldGroup, 3.5, 12.25, 0, 0.45, 0.9, 220, dk, false);
-    for (let pz = -92; pz <= 88; pz += 26) {
-      // Keep the spawn sightline (z = 12..44) crystal clear down the center boulevard
-      if (pz >= 8 && pz <= 42) continue;
+    addBox(worldGroup, 0, 11.4, 0, 6.8, 1.35, 296, conc, false);
+    addBox(worldGroup, -3.5, 12.25, 0, 0.45, 0.9, 296, dk, false);
+    addBox(worldGroup, 3.5, 12.25, 0, 0.45, 0.9, 296, dk, false);
+    // Pillars placed between intersections and outside spawn sightline
+    for (const pz of [-130, -104, -46, -24, 52, 98, 128]) {
       addCyl(worldGroup, 0, 5.4, pz, 1.0, 1.15, 10.8, conc, 8);
       addBox(worldGroup, 0, 10.5, pz, 6.2, 0.9, 2.2, conc, false);
+      addCollider(0, pz, 2.2, 2.2);
     }
   }
 
-  // Burning Orange Emergency Flares along the vast boulevard!
-  const flarePositions = [[-8, 22], [8.5, 8], [-9.5, -16], [9, -40], [-7, -68]];
+  // Emergency Flares (emissive glow meshes — zero extra PointLights)
+  const flarePositions = [[-8, 22], [8.5, 8], [-9.5, -16], [9, -40], [-70, -2], [70, 2], [-7, -92]];
+  const flareGlowMat = new THREE.MeshBasicMaterial({ color: 0xff6b2b });
   for (const [fx, fz] of flarePositions) {
     addCyl(worldGroup, fx, 0.12, fz, 0.12, 0.14, 0.28, mat(0xc92a2a), 6);
-    const fGlow = new THREE.Mesh(new THREE.IcosahedronGeometry(0.28, 0), new THREE.MeshBasicMaterial({ color: 0xff6b2b }));
+    const fGlow = new THREE.Mesh(new THREE.IcosahedronGeometry(0.28, 0), flareGlowMat);
     fGlow.position.set(fx, 0.34, fz);
     worldGroup.add(fGlow);
-    const fLight = new THREE.PointLight(0xff5b24, 2.4, 18);
-    fLight.position.set(fx, 1.2, fz);
-    worldGroup.add(fLight);
   }
 
   // Hovering Rescue Helicopter above Esplanade / Finale!
   chopperRotor = null;
   if (mp.hasChopper) {
     const heli = new THREE.Group();
-    heli.position.set(0, 24, -84);
+    heli.position.set(0, 24, -118);
     addBox(heli, 0, 0, 0, 2.8, 2.2, 7.2, mat(0x2d353c, 0.55, 0.35), false);
     addBox(heli, 0, 0.3, 5.2, 0.7, 0.9, 5.2, mat(0x2d353c, 0.55, 0.35), false);
     const rotor = new THREE.Group();
@@ -892,7 +1041,7 @@ function buildWorld(mp) {
     chopperRotor = rotor;
     const spot = new THREE.SpotLight(0xeef6ff, 12, 65, 0.42, 0.4);
     spot.position.set(0, -1, 0);
-    spot.target.position.set(0, 0, -84);
+    spot.target.position.set(0, 0, -118);
     worldGroup.add(spot.target);
     heli.add(spot);
     worldGroup.add(heli);
@@ -901,33 +1050,46 @@ function buildWorld(mp) {
   if (mp.hasBridge) buildHowrahBridge(worldGroup);
   if (mp.hasVictoria) buildVictoriaMemorial(worldGroup);
 
-  // Burning barrel fires, WWZ sandbag defensive lines, flashing emergency vans & 3D ash field!
+  // Burning barrels (smart light budget: 4 lit + 2 unlit) & sandbag defensive lines
   barrels = [];
   emergencyVans = [];
-  const bCoords = [[-7.2, 16], [7.8, 6], [-8.8, -22], [8.5, -48], [-6.8, -74]];
-  for (const [bx, bz] of bCoords) {
-    const b = buildBurningBarrel(bx, bz);
+  const bCoords = [
+    [-7.2, 16, true],
+    [7.8, 6, true],
+    [-68, -28, true],
+    [68, 24, true],
+    [-8.8, -22, false],
+    [8.5, -48, false]
+  ];
+  for (const [bx, bz, lit] of bCoords) {
+    const b = buildBurningBarrel(bx, bz, lit);
     worldGroup.add(b);
     barrels.push(b);
   }
   worldGroup.add(buildSandbagWall(-4.8, 24, 0.12));
   worldGroup.add(buildSandbagWall(5.2, -12, -0.18));
   worldGroup.add(buildSandbagWall(-3.5, -52, 0.08));
+  worldGroup.add(buildSandbagWall(-74, -4, 0));
+  worldGroup.add(buildSandbagWall(74, 4, 0));
 
   const van1 = buildEmergencyVan(-10.2, -6, 0.25);
   const van2 = buildEmergencyVan(10.5, -36, -0.3);
   worldGroup.add(van1, van2);
   emergencyVans.push(van1, van2);
+  addCollider(-10.2, -6, 2.6, 5.0);
+  addCollider(10.5, -36, 2.6, 5.0);
 
-  atmospherePts = createAtmosphereField(240, mp.roadWidth + 24);
+  atmospherePts = createAtmosphereField(320, 280);
   worldGroup.add(atmospherePts);
 
-  // NPC Vendor Stall (Dada's Shop) safely near spawn lane
-  npcVendor = buildNpcVendor(worldGroup, -Math.min(6.4, mp.arenaHalfX - 1.2), 28);
+  // 3 Dada's Stalls (NPC Shops) across the 300m open city!
+  buildNpcVendor(worldGroup, -11, 28, true);   // South Spawn Plaza
+  buildNpcVendor(worldGroup, -68, -22, true); // West Market Avenue
+  buildNpcVendor(worldGroup, 68, 18, true);   // East Avenue
 
-  // Safe House / Finale SOS Tower
+  // Safe House / Finale SOS Tower at North end of Grand Avenue
   safeHouse = new THREE.Group();
-  safeHouse.position.set(0, 0, -86);
+  safeHouse.position.set(0, 0, -120);
   const isFinale = playMode === 'story' && selectedChapter.ch === 10;
   addBox(safeHouse, 0, 1.7, 0, 8.2, 3.4, 5.2, mat(isFinale ? 0x24425c : 0x274d3e));
   addBox(safeHouse, 0, 3.55, 0, 8.6, 0.32, 5.5, dark);
@@ -947,12 +1109,13 @@ function buildWorld(mp) {
   beaconLight.position.set(0, 5, 2);
   safeHouse.add(beaconLight);
   const beam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.18, 0.65, 22, 8, 1, true),
-    new THREE.MeshBasicMaterial({ color: 0x3ee393, transparent: true, opacity: 0.16, side: THREE.DoubleSide })
+    new THREE.CylinderGeometry(0.18, 0.65, 24, 8, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0x3ee393, transparent: true, opacity: 0.18, side: THREE.DoubleSide })
   );
-  beam.position.set(0, 12, 0);
+  beam.position.set(0, 13, 0);
   safeHouse.add(beam);
   worldGroup.add(safeHouse);
+  addCollider(0, -120, 8.2, 5.2);
 }
 
 // ==================== ENTITIES ====================
@@ -998,11 +1161,19 @@ function spawnPickup(x, z, type) {
   pickups.push(g);
 }
 
+const particleGeo = new THREE.BoxGeometry(0.14, 0.14, 0.14);
+const particleMatCache = new Map();
+function getParticleMat(color) {
+  if (!particleMatCache.has(color)) {
+    particleMatCache.set(color, new THREE.MeshBasicMaterial({ color }));
+  }
+  return particleMatCache.get(color);
+}
+
 function spawnParticles(pos, color, count = 8, speed = 5) {
-  const geo = new THREE.BoxGeometry(0.14, 0.14, 0.14);
-  const m = new THREE.MeshBasicMaterial({ color });
+  const m = getParticleMat(color);
   for (let i = 0; i < count; i++) {
-    const p = new THREE.Mesh(geo, m);
+    const p = new THREE.Mesh(particleGeo, m);
     p.position.copy(pos);
     dynamicGroup.add(p);
     particles.push({ mesh: p, vx: (Math.random() - 0.5) * speed, vy: 1.5 + Math.random() * speed * 0.8, vz: (Math.random() - 0.5) * speed, life: 0.3 + Math.random() * 0.25 });
@@ -1045,6 +1216,7 @@ let score = 0;
 let runScrap = 0;
 let batCd = 0;
 let shootCd = 0;
+let grenadeCd = 0;
 let adrenCd = 0;
 let jumpVel = 0;
 let shakeAmt = 0;
@@ -1089,6 +1261,26 @@ function activeBoss() {
   return zombies.find((z) => !z.userData.dead && z.userData.type === 'boss') || null;
 }
 
+function findClearRingPoint(minR, maxR, pad = 1.2, preferAngle = null) {
+  const minX = -selectedMap.arenaHalfX + 2;
+  const maxX = selectedMap.arenaHalfX - 2;
+  const minZ = selectedMap.arenaMinZ + 2;
+  const maxZ = selectedMap.arenaMaxZ - 2;
+  for (let attempt = 0; attempt < 16; attempt++) {
+    const ang = preferAngle !== null && attempt < 6
+      ? preferAngle + (Math.random() - 0.5) * 0.9
+      : Math.random() * Math.PI * 2;
+    const rad = minR + Math.random() * (maxR - minR);
+    const x = THREE.MathUtils.clamp(player.position.x + Math.cos(ang) * rad, minX, maxX);
+    const z = THREE.MathUtils.clamp(player.position.z + Math.sin(ang) * rad, minZ, maxZ);
+    if (!isInsideCollider(x, z, pad)) return [x, z];
+  }
+  return [
+    THREE.MathUtils.clamp(player.position.x + (Math.random() - 0.5) * 16, minX, maxX),
+    THREE.MathUtils.clamp(player.position.z - 28, minZ, maxZ)
+  ];
+}
+
 function spawnWave(waveNum) {
   const diff = DIFFICULTIES[selectedDiffKey];
   const count = Math.max(8, 10 + waveNum * 4 + diff.countAdd);
@@ -1099,7 +1291,8 @@ function spawnWave(waveNum) {
   if (spawnBossNow) {
     const bossNames = ['PARA COUNCILLOR TITAN', 'WARD CHAIRMAN', 'MLA JUGGERNAUT', 'DEPUTY SECRETARY', 'THE MANTRI APEX'];
     const bName = playMode === 'story' ? selectedChapter.boss : bossNames[Math.min(bossNames.length - 1, Math.floor(waveNum / 2) - 1)];
-    createZombieModel(0, Math.max(selectedMap.arenaMinZ + 12, player.position.z - 32), 'boss', diff, bName);
+    const [bx, bz] = findClearRingPoint(36, 48, 1.8, -Math.PI / 2);
+    createZombieModel(bx, bz, 'boss', diff, bName);
     sfx.setBossMode(true);
     sfx.shockSting();
     playAudioFile('./audio/sfx_zombie_roar.mp3', 0.8);
@@ -1110,16 +1303,16 @@ function spawnWave(waveNum) {
   }
 
   for (let i = 0; i < count; i++) {
-    const spreadX = (Math.random() - 0.5) * (selectedMap.arenaHalfX * 1.72);
-    let spawnZ = player.position.z - 22 - Math.random() * 52;
-    if (spawnZ < selectedMap.arenaMinZ + 6) spawnZ = selectedMap.arenaMinZ + 8 + Math.random() * 16;
+    const [sx, sz] = findClearRingPoint(26, 62, 1.2);
     const r = Math.random();
     const type = r < 0.14 ? 'brute' : r < 0.48 ? 'runner' : 'shambler';
-    createZombieModel(spreadX, spawnZ, type, diff);
+    createZombieModel(sx, sz, type, diff);
   }
 
-  spawnPickup((Math.random() - 0.5) * (selectedMap.arenaHalfX * 1.1), Math.max(-72, player.position.z - 14 - Math.random() * 18), 'medkit');
-  spawnPickup((Math.random() - 0.5) * (selectedMap.arenaHalfX * 1.1), Math.max(-68, player.position.z - 10 - Math.random() * 20), 'ammo');
+  const [mx, mz] = findClearRingPoint(14, 36, 1.0);
+  const [ax, az] = findClearRingPoint(14, 36, 1.0);
+  spawnPickup(mx, mz, 'medkit');
+  spawnPickup(ax, az, 'ammo');
 
   sfx.waveHorn();
   showWaveBanner(playMode === 'story' ? `CH.${String(selectedChapter.ch).padStart(2, '0')} · WAVE ${waveNum}` : `WAVE ${String(waveNum).padStart(2, '0')}`);
@@ -1218,6 +1411,7 @@ function startNewGame() {
   runScrap = 0;
   batCd = 0;
   shootCd = 0;
+  grenadeCd = 0;
   adrenCd = 0;
   jumpVel = 0;
   shakeAmt = 0;
@@ -1430,12 +1624,13 @@ function doBatMelee() {
   player.rotation.y = Math.atan2(fx, fz);
 
   let hitAny = false;
+  const meleeRange = selectedWeapon.type === 'melee' ? selectedWeapon.range : 3.8;
   for (const z of zombies) {
     if (z.userData.dead) continue;
     const dx = z.position.x - player.position.x;
     const dz = z.position.z - player.position.z;
     const dist = Math.hypot(dx, dz);
-    if (dist < 3.8) {
+    if (dist < meleeRange) {
       const nx = dx / (dist || 1);
       const nz = dz / (dist || 1);
       if (nx * fx + nz * fz > -0.15 || dist < 1.8) {
@@ -1471,7 +1666,7 @@ function doShoot() {
   const dir = new THREE.Vector3(fx, -Math.sin(pitch) * 0.35, fz).normalize();
 
   let bestZ = null;
-  let bestT = selectedChar.id === 'joy' ? 68 : 48;
+  let bestT = selectedWeapon.type === 'ranged' ? selectedWeapon.range : (selectedChar.id === 'joy' ? 68 : 48);
   for (const z of zombies) {
     if (z.userData.dead) continue;
     const zCenter = new THREE.Vector3(z.position.x, z.position.y + (z.userData.type === 'boss' ? 2.1 : 1.3), z.position.z);
@@ -1501,10 +1696,12 @@ function doReload() {
 }
 
 function doGrenade() {
-  if (gameState !== 'playing' || grenadeCount <= 0) {
+  if (gameState !== 'playing' || grenadeCd > 0) return;
+  if (grenadeCount <= 0) {
     showToast('No grenades left! Visit Dada’s Stall.');
     return;
   }
+  grenadeCd = 0.45;
   grenadeCount--;
   const fx = -Math.sin(yaw);
   const fz = -Math.cos(yaw);
@@ -1519,12 +1716,17 @@ function doGrenade() {
   updateHud();
 }
 
+let lastSkillAt = 0;
 function doSkill() {
   if (gameState !== 'playing') return;
+  const now = performance.now();
   if (adrenCd > 0) {
-    showToast(`${selectedChar.skillName} ready in ${Math.ceil(adrenCd)}s`);
+    if (now - lastSkillAt > 700) {
+      showToast(`${selectedChar.skillName} ready in ${Math.ceil(adrenCd)}s`);
+    }
     return;
   }
+  lastSkillAt = now;
   adrenCd = 11;
   stamina = maxStamina;
   if (selectedChar.id === 'sreeja' || selectedChar.id === 'srijeeta') hp = Math.min(maxHp, hp + 28);
@@ -1555,7 +1757,9 @@ function doSkill() {
 
 function findInteractable() {
   if (!player) return null;
-  if (npcVendor && player.position.distanceTo(npcVendor.position) < 4.5) return { kind: 'shop' };
+  for (const v of npcVendors) {
+    if (player.position.distanceTo(v.position) < 4.5) return { kind: 'shop' };
+  }
   if (safeHouse && player.position.distanceTo(safeHouse.position) < 7.2) return { kind: 'safehouse' };
   for (const p of pickups) {
     if (p.userData.active && player.position.distanceTo(p.position) < 2.8) return { kind: 'pickup', item: p };
@@ -1618,8 +1822,10 @@ function doJump() {
 }
 
 // ==================== INPUT ====================
+const DISCRETE_ACTION_KEYS = new Set(['Escape', 'Space', 'KeyF', 'KeyR', 'KeyG', 'KeyQ', 'KeyE']);
 document.addEventListener('keydown', (e) => {
   keys[e.code] = true;
+  if (e.repeat && DISCRETE_ACTION_KEYS.has(e.code)) return;
   if (e.code === 'Escape') {
     if (gameState === 'playing') pauseGame();
     else if (gameState === 'paused' || gameState === 'shop') resumeGame();
@@ -1795,7 +2001,7 @@ function updateHud() {
 }
 
 function renderMinimap() {
-  const w = minimapCanvas.width, cx = w / 2, cy = w / 2, scale = 1.1;
+  const w = minimapCanvas.width, cx = w / 2, cy = w / 2, scale = 0.65;
   mmCtx.clearRect(0, 0, w, w);
   mmCtx.fillStyle = 'rgba(12, 16, 22, 0.92)';
   mmCtx.beginPath(); mmCtx.arc(cx, cy, cx - 1, 0, Math.PI * 2); mmCtx.fill();
@@ -1810,19 +2016,36 @@ function renderMinimap() {
       const dx = wx - player.position.x, dz = wz - player.position.z;
       return [cx + (dx * cos - dz * sin) * scale, cy + (dx * sin + dz * cos) * scale];
     };
-    if (npcVendor) {
-      const [vx, vy] = toMini(npcVendor.position.x, npcVendor.position.z);
+
+    // GTA-style city block footprints on radar
+    mmCtx.fillStyle = 'rgba(255, 255, 255, 0.08)';
+    for (const blk of cityBlockFootprints) {
+      const [bx, by] = toMini(blk.x, blk.z);
+      if (bx < -30 || bx > w + 30 || by < -30 || by > w + 30) continue;
+      mmCtx.save();
+      mmCtx.translate(bx, by);
+      mmCtx.rotate(yaw);
+      mmCtx.fillRect((-blk.w * scale) * 0.5, (-blk.d * scale) * 0.5, blk.w * scale, blk.d * scale);
+      mmCtx.restore();
+    }
+
+    for (const v of npcVendors) {
+      const [vx, vy] = toMini(v.position.x, v.position.z);
       mmCtx.fillStyle = '#ff9900'; mmCtx.fillRect(vx - 3.5, vy - 3.5, 7, 7);
     }
     if (safeHouse) {
       const [sx, sy] = toMini(safeHouse.position.x, safeHouse.position.z);
       mmCtx.fillStyle = '#3ee393'; mmCtx.beginPath(); mmCtx.arc(sx, sy, 5, 0, Math.PI * 2); mmCtx.fill();
     }
+    for (const bot of aiBots) {
+      const [ax, ay] = toMini(bot.mesh.position.x, bot.mesh.position.z);
+      mmCtx.fillStyle = '#48c6ef'; mmCtx.beginPath(); mmCtx.arc(ax, ay, 3.2, 0, Math.PI * 2); mmCtx.fill();
+    }
     for (const z of zombies) {
       if (z.userData.dead) continue;
       const [zx, zy] = toMini(z.position.x, z.position.z);
       mmCtx.fillStyle = z.userData.type === 'boss' ? '#ff26ff' : z.userData.type === 'runner' ? '#c7ff3b' : '#ff4c42';
-      mmCtx.beginPath(); mmCtx.arc(zx, zy, z.userData.type === 'boss' ? 5 : 3, 0, Math.PI * 2); mmCtx.fill();
+      mmCtx.beginPath(); mmCtx.arc(zx, zy, z.userData.type === 'boss' ? 5 : 2.8, 0, Math.PI * 2); mmCtx.fill();
     }
     mmCtx.fillStyle = '#f5b82e';
     mmCtx.beginPath(); mmCtx.moveTo(cx, cy - 6); mmCtx.lineTo(cx - 4.5, cy + 5); mmCtx.lineTo(cx + 4.5, cy + 5); mmCtx.closePath(); mmCtx.fill();
@@ -1876,6 +2099,7 @@ function updatePlayer(dt) {
     player.userData.armR.rotation.x *= 0.82;
     player.userData.armR.rotation.y *= 0.82;
   }
+  resolveWorldCollision(player.position, 0.55);
   player.position.x = THREE.MathUtils.clamp(player.position.x, -selectedMap.arenaHalfX, selectedMap.arenaHalfX);
   player.position.z = THREE.MathUtils.clamp(player.position.z, selectedMap.arenaMinZ, selectedMap.arenaMaxZ);
   jumpVel -= 20 * dt;
@@ -1884,6 +2108,7 @@ function updatePlayer(dt) {
 
   if (batCd > 0) batCd -= dt;
   if (shootCd > 0) shootCd -= dt;
+  if (grenadeCd > 0) grenadeCd -= dt;
   if (adrenCd > 0) adrenCd -= dt;
   if (reloadTimer > 0) {
     reloadTimer -= dt;
@@ -1942,6 +2167,7 @@ function updateZombies(dt) {
       ui.damageFlash.style.opacity = '0.85';
       setTimeout(() => { ui.damageFlash.style.opacity = '0'; }, 220);
     }
+    resolveWorldCollision(z.position, ud.type === 'boss' ? 1.1 : 0.55);
     z.position.x = THREE.MathUtils.clamp(z.position.x, -selectedMap.arenaHalfX - 1.5, selectedMap.arenaHalfX + 1.5);
     z.position.z = THREE.MathUtils.clamp(z.position.z, selectedMap.arenaMinZ, selectedMap.arenaMaxZ);
     ud.attackCd = Math.max(0, ud.attackCd - dt);
@@ -2038,6 +2264,7 @@ function updateSquadAndLan(dt) {
       const spd = Math.min(6.2, dist * 2.2);
       bot.mesh.position.x += (dx / dist) * spd * dt;
       bot.mesh.position.z += (dz / dist) * spd * dt;
+      resolveWorldCollision(bot.mesh.position, 0.5);
       bot.mesh.rotation.y = Math.atan2(dx, dz);
       bot.phase += dt * 11;
       bot.mesh.userData.legL.rotation.x = Math.sin(bot.phase) * 0.45;
@@ -2101,7 +2328,7 @@ function updateSquadAndLan(dt) {
 
 function animate() {
   requestAnimationFrame(animate);
-  const dt = Math.min(clock.getDelta(), 0.05);
+  const dt = Math.min(clock.getDelta(), 0.1);
   const nowSec = performance.now() * 0.001;
   if (beaconLight) beaconLight.intensity = 3.8 + Math.sin(nowSec * 5) * 1.2;
   if (chopperRotor) chopperRotor.rotation.y += dt * 16;
@@ -2110,7 +2337,7 @@ function animate() {
   for (let i = 0; i < barrels.length; i++) {
     const b = barrels[i];
     b.userData.flame.scale.y = 0.8 + Math.sin(nowSec * 14 + i) * 0.28;
-    b.userData.light.intensity = 4.5 + Math.sin(nowSec * 19 + i * 2) * 1.4;
+    if (b.userData.light) b.userData.light.intensity = 4.5 + Math.sin(nowSec * 19 + i * 2) * 1.4;
   }
   for (let i = 0; i < emergencyVans.length; i++) {
     const v = emergencyVans[i];
